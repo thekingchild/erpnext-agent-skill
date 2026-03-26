@@ -1,0 +1,9 @@
+{
+  "name": "erpnext",
+  "display_name": "ERPNext / Frappe API Skill",
+  "version": "1.0.0",
+  "author": "Nova",
+  "entrypoint": "skill_main.py",
+  "description": "Search, query, and generate reports from ERPNext via Frappe REST/RPC. Uses environment variables for secrets.",
+  "requires": ["requests>=2.20"]
+}
