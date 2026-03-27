@@ -1,39 +1,89 @@
 """
-Natural-language date range parser for ERPNext skill
+Natural-language filter parser for ERPNext skill.
 
-Functions:
-- parse_nl_date_range(text, ref_date=None, fiscal_year_start=1, week_mode='to_today') -> (start_date_str, end_date_str)
-- parse_nl_filters(text, field='posting_date', fiscal_year_start=1, week_mode='to_today') -> filters list
+Parses natural language date ranges, status phrases, and combined filters
+into Frappe-compatible filter lists.
 
-Supported inputs (examples):
-- "today", "yesterday"
-- "this week", "last week"
-- "this month", "last month"
-- "last 7 days", "last 30 days"
-- "Q1 2024", "Q4 2025"
-- "FY 2024" (uses fiscal_year_start)
-- "between 2024-01-01 and 2024-03-31"
-- "from March 1 2024 to March 31 2024"
+Supported date inputs:
+  "today", "yesterday"
+  "this week", "last week"
+  "this month", "last month"
+  "this quarter", "last quarter"
+  "last 7 days", "last 30 days", "last N days"
+  "Q1 2024", "Q4 2025" (quarter + year)
+  "FY 2024" (fiscal year, configurable start month)
+  "between 2024-01-01 and 2024-03-31"
+  "from March 1 2024 to March 31 2024"
+  "March 2024" (single month)
+  "2024" (full year)
 
-This implementation uses dateutil.parser for flexible date parsing.
+Supported status patterns:
+  "open" -> status in (Open, Draft, Pending, ...)
+  "closed" -> status in (Closed, Completed, Cancelled, ...)
+  "pending" -> status in (Pending, To Deliver, To Bill, ...)
+  exact: "status=Submitted" or "status:Draft"
+
+Combined filters:
+  "last month status:open" -> date range + status filter
 """
 
 from __future__ import annotations
 import re
 import datetime
-from dateutil import parser as dateparser
-from typing import Tuple, Optional, List
+from typing import Tuple, Optional, List, Any
+
+try:
+    from dateutil import parser as dateparser
+except ImportError:
+    dateparser = None
 
 
-def _parse_date(text: str, ref_date: Optional[datetime.date] = None) -> datetime.date:
-    """Parse a single date string into a date object. If only a year or month-year is provided,
-    try to interpret reasonably (e.g., 'March 2024' -> first of March).
-    """
-    if ref_date is None:
-        ref_date = datetime.date.today()
-    # dateutil.parser.parse returns datetime; ensure we get a date
-    dt = dateparser.parse(text, default=datetime.datetime(ref_date.year, ref_date.month, ref_date.day))
-    return dt.date()
+# ---------------------------------------------------------------------------
+# Status keyword mappings
+# ---------------------------------------------------------------------------
+
+STATUS_OPEN = [
+    "Open",
+    "Draft",
+    "Pending",
+    "Unpaid",
+    "Not Delivered",
+    "To Deliver",
+    "To Bill",
+    "To Pay",
+]
+STATUS_CLOSED = [
+    "Closed",
+    "Completed",
+    "Cancelled",
+    "Paid",
+    "Delivered",
+    "Submitted",
+    "Converted",
+]
+STATUS_PENDING = ["Pending", "To Deliver", "To Bill", "To Receive", "To Pay", "Overdue"]
+
+STATUS_MAP = {
+    "open": STATUS_OPEN,
+    "closed": STATUS_CLOSED,
+    "completed": STATUS_CLOSED,
+    "pending": STATUS_PENDING,
+    "overdue": ["Overdue"],
+    "unpaid": ["Unpaid"],
+    "paid": ["Paid"],
+    "draft": ["Draft"],
+    "submitted": ["Submitted"],
+    "cancelled": ["Cancelled"],
+}
+
+
+# ---------------------------------------------------------------------------
+# Date helpers
+# ---------------------------------------------------------------------------
+
+
+def _today(ref: Optional[datetime.date] = None) -> datetime.date:
+    return ref or datetime.date.today()
 
 
 def _month_range(year: int, month: int) -> Tuple[datetime.date, datetime.date]:
@@ -41,144 +91,271 @@ def _month_range(year: int, month: int) -> Tuple[datetime.date, datetime.date]:
     if month == 12:
         end = datetime.date(year, 12, 31)
     else:
-        next_month = datetime.date(year, month + 1, 1)
-        end = next_month - datetime.timedelta(days=1)
+        end = datetime.date(year, month + 1, 1) - datetime.timedelta(days=1)
     return start, end
 
 
 def _quarter_range(year: int, quarter: int) -> Tuple[datetime.date, datetime.date]:
-    assert 1 <= quarter <= 4
+    if not 1 <= quarter <= 4:
+        raise ValueError(f"Quarter must be 1-4, got {quarter}")
     start_month = 3 * (quarter - 1) + 1
     start = datetime.date(year, start_month, 1)
     end_month = start_month + 2
-    _, end_day = _month_range(year, end_month)
-    return start, end_day
+    _, end = _month_range(year, end_month)
+    return start, end
 
 
-def parse_nl_date_range(text: str, ref_date: Optional[datetime.date] = None, fiscal_year_start: int = 1, week_mode: str = "to_today") -> Tuple[str, str]:
-    """Parse natural language date range into (start_iso, end_iso).
+def _year_range(year: int) -> Tuple[datetime.date, datetime.date]:
+    return datetime.date(year, 1, 1), datetime.date(year, 12, 31)
 
-    week_mode: 'to_today' means this week = Monday..today; 'full_week' means Monday..Sunday for the full week.
-    fiscal_year_start: month number (1-12) for fiscal year parsing.
+
+def _parse_flexible_date(text: str, ref: datetime.date) -> datetime.date:
+    """Parse a date string flexibly using dateutil or manual fallback."""
+    text = text.strip()
+    if dateparser:
+        dt = dateparser.parse(
+            text, default=datetime.datetime(ref.year, ref.month, ref.day)
+        )
+        return dt.date()
+    # Manual fallback for common formats
+    for fmt in (
+        "%Y-%m-%d",
+        "%d-%m-%Y",
+        "%m/%d/%Y",
+        "%B %d %Y",
+        "%b %d %Y",
+        "%d %B %Y",
+        "%d %b %Y",
+    ):
+        try:
+            return datetime.datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    raise ValueError(f"Cannot parse date: '{text}'")
+
+
+# ---------------------------------------------------------------------------
+# Main parser
+# ---------------------------------------------------------------------------
+
+
+def parse_nl_date_range(
+    text: str,
+    ref_date: Optional[datetime.date] = None,
+    fiscal_year_start: int = 1,
+    week_mode: str = "to_today",
+) -> Tuple[str, str]:
+    """Parse natural language date phrase into (start_iso, end_iso).
+
+    Args:
+        text: Natural language date phrase.
+        ref_date: Reference date for relative phrases (default: today).
+        fiscal_year_start: Month number (1-12) for fiscal year start.
+        week_mode: "to_today" (Mon..today) or "full_week" (Mon..Sun).
+
+    Returns:
+        Tuple of (start_date_str, end_date_str) in ISO format.
     """
-    if ref_date is None:
-        ref_date = datetime.date.today()
-    text_clean = text.strip().lower()
+    ref = _today(ref_date)
+    t = text.strip().lower()
 
-    # direct keywords
-    if text_clean in ("today", "tod"):
-        return ref_date.isoformat(), ref_date.isoformat()
-    if text_clean in ("yesterday",):
-        dt = ref_date - datetime.timedelta(days=1)
-        return dt.isoformat(), dt.isoformat()
+    # --- Exact day keywords ---
+    if t in ("today", "tod"):
+        return ref.isoformat(), ref.isoformat()
+    if t in ("yesterday",):
+        d = ref - datetime.timedelta(days=1)
+        return d.isoformat(), d.isoformat()
+    if t in ("tomorrow",):
+        d = ref + datetime.timedelta(days=1)
+        return d.isoformat(), d.isoformat()
 
-    m = re.match(r"last\s+(\d+)\s+days", text_clean)
+    # --- Last N days ---
+    m = re.match(r"last\s+(\d+)\s+days?", t)
     if m:
         n = int(m.group(1))
-        start = ref_date - datetime.timedelta(days=n - 1)
-        return start.isoformat(), ref_date.isoformat()
+        start = ref - datetime.timedelta(days=n - 1)
+        return start.isoformat(), ref.isoformat()
 
-    # between / from ... to ...
-    m = re.match(r"between\s+(.+)\s+and\s+(.+)", text_clean)
+    # --- Between / from ... to ... ---
+    m = re.match(r"between\s+(.+?)\s+and\s+(.+)$", t)
     if m:
-        d1 = _parse_date(m.group(1), ref_date)
-        d2 = _parse_date(m.group(2), ref_date)
-        return d1.isoformat(), d2.isoformat()
-    m = re.match(r"from\s+(.+)\s+to\s+(.+)", text_clean)
-    if m:
-        d1 = _parse_date(m.group(1), ref_date)
-        d2 = _parse_date(m.group(2), ref_date)
+        d1 = _parse_flexible_date(m.group(1), ref)
+        d2 = _parse_flexible_date(m.group(2), ref)
         return d1.isoformat(), d2.isoformat()
 
-    # specific phrases
-    if text_clean in ("this week", "current week", "week"):
-        # week starts Monday
-        start = ref_date - datetime.timedelta(days=ref_date.weekday())
-        if week_mode == "to_today":
-            end = ref_date
-        else:
-            end = start + datetime.timedelta(days=6)
+    m = re.match(r"from\s+(.+?)\s+to\s+(.+)$", t)
+    if m:
+        d1 = _parse_flexible_date(m.group(1), ref)
+        d2 = _parse_flexible_date(m.group(2), ref)
+        return d1.isoformat(), d2.isoformat()
+
+    # --- Week ---
+    if t in ("this week", "current week", "week"):
+        start = ref - datetime.timedelta(days=ref.weekday())
+        end = start + datetime.timedelta(days=6) if week_mode == "full_week" else ref
         return start.isoformat(), end.isoformat()
-    if text_clean in ("last week",):
-        # previous week Monday..Sunday
-        start = ref_date - datetime.timedelta(days=ref_date.weekday() + 7)
+
+    if t in ("last week",):
+        start = ref - datetime.timedelta(days=ref.weekday() + 7)
         end = start + datetime.timedelta(days=6)
         return start.isoformat(), end.isoformat()
 
-    if text_clean in ("this month", "current month"):
-        start = datetime.date(ref_date.year, ref_date.month, 1)
-        if week_mode == "to_today":
-            end = ref_date
-        else:
-            end = _month_range(ref_date.year, ref_date.month)[1]
+    # --- Month ---
+    if t in ("this month", "current month"):
+        start = datetime.date(ref.year, ref.month, 1)
+        end = _month_range(ref.year, ref.month)[1] if week_mode == "full_week" else ref
         return start.isoformat(), end.isoformat()
-    if text_clean in ("last month",):
-        y = ref_date.year
-        mth = ref_date.month - 1
+
+    if t in ("last month",):
+        y, mth = ref.year, ref.month - 1
         if mth == 0:
-            mth = 12
-            y -= 1
+            mth, y = 12, y - 1
         start, end = _month_range(y, mth)
         return start.isoformat(), end.isoformat()
 
-    # quarters e.g., q1 2024 or q3
-    m = re.match(r"q(\d)\s*(\d{4})?", text_clean)
+    # --- Quarter ---
+    m = re.match(r"q(\d)\s*(\d{4})?", t)
     if m:
         q = int(m.group(1))
-        year = int(m.group(2)) if m.group(2) else ref_date.year
+        year = int(m.group(2)) if m.group(2) else ref.year
         start, end = _quarter_range(year, q)
         return start.isoformat(), end.isoformat()
 
-    # this quarter / last quarter
-    if text_clean in ("this quarter",):
-        # determine current quarter
-        q = (ref_date.month - 1) // 3 + 1
-        start, end = _quarter_range(ref_date.year, q)
+    if t in ("this quarter", "current quarter"):
+        q = (ref.month - 1) // 3 + 1
+        start, end = _quarter_range(ref.year, q)
         if week_mode == "to_today":
-            end = ref_date
+            end = ref
         return start.isoformat(), end.isoformat()
-    if text_clean in ("last quarter",):
-        q = (ref_date.month - 1) // 3 + 1
+
+    if t in ("last quarter",):
+        q = (ref.month - 1) // 3 + 1
         q -= 1
-        year = ref_date.year
+        year = ref.year
         if q == 0:
-            q = 4
-            year -= 1
+            q, year = 4, year - 1
         start, end = _quarter_range(year, q)
         return start.isoformat(), end.isoformat()
 
-    # fiscal year e.g., FY 2024
-    m = re.match(r"fy\s*(\d{4})", text_clean)
+    # --- Fiscal year: FY 2024 ---
+    m = re.match(r"fy\s*(\d{4})", t)
     if m:
         fy = int(m.group(1))
         start_year = fy - 1 if fiscal_year_start > 1 else fy
-        # fiscal year defined as: start = (start_year, fiscal_year_start, 1) to end = start + 1 year -1 day
         start = datetime.date(start_year, fiscal_year_start, 1)
-        try:
-            end = datetime.date(start.year + 1, fiscal_year_start, 1) - datetime.timedelta(days=1)
-        except ValueError:
-            # handle month wrap
-            end = datetime.date(start.year + 1, 12, 31)
+        end = datetime.date(start.year + 1, fiscal_year_start, 1) - datetime.timedelta(
+            days=1
+        )
         return start.isoformat(), end.isoformat()
 
-    # last N months? not implemented directly - try to parse as date or month-year
-    # try formats like 'march 2024' or pure date
+    # --- Year: just "2024" ---
+    m = re.match(r"^(\d{4})$", t)
+    if m:
+        year = int(m.group(1))
+        start, end = _year_range(year)
+        return start.isoformat(), end.isoformat()
+
+    # --- Month + Year: "march 2024", "mar 2024" ---
+    m = re.match(r"(\w+)\s+(\d{4})", t)
+    if m:
+        try:
+            d = _parse_flexible_date(f"1 {m.group(1)} {m.group(2)}", ref)
+            start, end = _month_range(d.year, d.month)
+            return start.isoformat(), end.isoformat()
+        except (ValueError, OverflowError):
+            pass
+
+    # --- Last N months ---
+    m = re.match(r"last\s+(\d+)\s+months?", t)
+    if m:
+        n = int(m.group(1))
+        end = ref
+        y, mth = ref.year, ref.month - n
+        while mth <= 0:
+            mth += 12
+            y -= 1
+        start = datetime.date(y, mth, 1)
+        return start.isoformat(), end.isoformat()
+
+    # --- Fallback: try to parse as a single date ---
     try:
-        d = _parse_date(text_clean, ref_date)
+        d = _parse_flexible_date(t, ref)
         return d.isoformat(), d.isoformat()
-    except Exception:
+    except (ValueError, OverflowError):
         pass
 
     raise ValueError(f"Unrecognized date phrase: '{text}'")
 
 
-def parse_nl_filters(text: str, field: str = "posting_date", fiscal_year_start: int = 1, week_mode: str = "to_today") -> List[List]:
-    """Return Frappe-style filters list for the given NL text and field.
+def parse_status_filter(text: str, field: str = "status") -> Optional[List[Any]]:
+    """Parse status keywords from text and return Frappe filter.
 
-    Example return: [["posting_date","=","2024-01-01"]] or
-    [["posting_date",">=","2024-01-01"],["posting_date","<=","2024-01-31"]]
+    Returns None if no status pattern found.
     """
-    start, end = parse_nl_date_range(text, fiscal_year_start=fiscal_year_start, week_mode=week_mode)
-    if start == end:
-        return [[field, "=", start]]
-    return [[field, ">=", start], [field, "<=", end]]
+    t = text.strip().lower()
+
+    # Explicit status=value or status:value
+    m = re.search(r"status\s*[=:]\s*(\w+)", t)
+    if m:
+        return [[field, "=", m.group(1).capitalize()]]
+
+    # Keyword lookup
+    for keyword, values in STATUS_MAP.items():
+        if keyword in t:
+            if len(values) == 1:
+                return [[field, "=", values[0]]]
+            return [[field, "in", values]]
+
+    return None
+
+
+def parse_nl_filters(
+    text: str,
+    field: str = "posting_date",
+    fiscal_year_start: int = 1,
+    week_mode: str = "to_today",
+) -> List[List[Any]]:
+    """Parse natural language text into Frappe-style filter list.
+
+    Handles both date ranges and status patterns.
+
+    Args:
+        text: Natural language filter text.
+        field: Date field name for date filters.
+        fiscal_year_start: Fiscal year start month.
+        week_mode: Week handling mode.
+
+    Returns:
+        Frappe-style filter list: [["field","op","value"], ...]
+
+    Examples:
+        parse_nl_filters("last month")
+        # [["posting_date",">=","2024-02-01"],["posting_date","<=","2024-02-29"]]
+
+        parse_nl_filters("Q1 2024 status:open")
+        # [["posting_date",">=","2024-01-01"],["posting_date","<=","2024-03-31"],
+        #  ["status","=","Open"]]
+    """
+    filters: List[List[Any]] = []
+
+    # Try to extract status first (it may appear alongside date text)
+    status_f = parse_status_filter(text, "status")
+    if status_f:
+        filters.extend(status_f)
+
+    # Try to extract date range
+    try:
+        start, end = parse_nl_date_range(
+            text, fiscal_year_start=fiscal_year_start, week_mode=week_mode
+        )
+        if start == end:
+            filters.append([field, "=", start])
+        else:
+            filters.append([field, ">=", start])
+            filters.append([field, "<=", end])
+    except ValueError:
+        # No date pattern found; that's OK if we have status filters
+        if not filters:
+            raise ValueError(f"Could not parse any filters from: '{text}'")
+
+    return filters

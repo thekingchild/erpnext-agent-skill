@@ -1,179 +1,269 @@
 """
-Report parser to normalize various ERPNext report shapes into a consistent table-like format.
+Report parser to normalize various ERPNext report shapes into a consistent table format.
 
-Functions:
-- normalize_report(response) -> dict with keys: columns (list of dicts), rows (list of dicts), raw (original)
+Handles:
+  - Script reports: {"columns": [...], "result": [...]}
+  - Query reports: {"message": {"columns": [...], "result": [...]}}
+  - Reportview: {"data": [...]}
+  - List of dicts
+  - List of lists with separate column defs
+  - Flat value lists
 
-Handles common shapes returned by ERPNext script reports and reportview:
-- {"data": {"columns": [...], "result": [...]}}
-- {"message": {"columns": [...], "result": [...]}}
-- {"columns": [...], "result": [...]}
-- return value is a list of dicts (rows)
-- return value is dict with "columns" as list of strings or dicts and "result" as list of lists
-
-Column formats supported:
-- dict: {"fieldname": "foo", "label": "Foo"}
-- string: "Foo:Link/DocType:200" -> derives fieldname from first token (lower, underscores)
-- string label: "Foo" -> derive fieldname from label
-
-Result formats supported:
-- list of lists: map using columns order
-- list of dicts: use directly
-- list of tuples: convert to list
-
-The goal is to return:
-{
-  "columns": [{"fieldname":"...","label":"..."}, ...],
-  "rows": [{col_fieldname: value, ...}, ...],
-  "raw": original_response
-}
-
-If normalization cannot find columns but response is a list of dicts, columns will be inferred from the union of keys.
+Output format:
+  {
+    "columns": [{"fieldname": str, "label": str, "fieldtype": str}, ...],
+    "rows": [{field: value, ...}, ...],
+    "raw": original_response,
+    "summary": optional summary dict
+  }
 """
 
-from typing import Any, Dict, List, Tuple
+from __future__ import annotations
+import re
+from typing import Any, Dict, List, Optional
 
 
-def _derive_fieldname_from_label(label: str) -> str:
-    # simple normalization: lowercase, replace spaces and non-alnum with underscore
-    import re
+def _derive_fieldname(label: str) -> str:
+    """Convert a label to a safe fieldname: lowercase, underscores for non-alnum."""
     fn = label.strip()
-    # sometimes label includes newlines etc
     fn = re.sub(r"\s+", "_", fn)
     fn = re.sub(r"[^0-9a-zA-Z_]+", "", fn)
     return fn.lower()
 
 
 def _parse_column(col: Any) -> Dict[str, str]:
-    # Return {'fieldname':..., 'label':...}
+    """Parse a column definition into {fieldname, label, fieldtype}.
+
+    Supports:
+      - dict: {"fieldname": "foo", "label": "Foo", "fieldtype": "Data"}
+      - string: "Customer:Link/Customer:200" or "Customer"
+    """
     if isinstance(col, dict):
-        fieldname = col.get("fieldname") or col.get("field") or col.get("id")
+        fieldname = col.get("fieldname") or col.get("field") or col.get("id") or ""
         label = col.get("label") or col.get("label_text") or fieldname
+        fieldtype = col.get("fieldtype") or col.get("type") or "Data"
         if not fieldname and label:
-            fieldname = _derive_fieldname_from_label(label)
-        return {"fieldname": fieldname, "label": label}
+            fieldname = _derive_fieldname(label)
+        return {"fieldname": fieldname, "label": label, "fieldtype": fieldtype}
+
     if isinstance(col, str):
-        # ERPNext sometimes uses strings like "Customer:Link/Customer:200" or just "Customer"
         parts = col.split(":")
-        label = parts[0]
-        fieldname = _derive_fieldname_from_label(label)
-        return {"fieldname": fieldname, "label": label}
-    # Fallback
+        label = parts[0].strip()
+        fieldname = _derive_fieldname(label)
+        fieldtype = parts[1] if len(parts) > 1 else "Data"
+        return {"fieldname": fieldname, "label": label, "fieldtype": fieldtype}
+
     label = str(col)
-    return {"fieldname": _derive_fieldname_from_label(label), "label": label}
+    return {"fieldname": _derive_fieldname(label), "label": label, "fieldtype": "Data"}
 
 
-def _extract_columns_and_result(resp: Any) -> Tuple[List[Dict[str, str]], Any]:
-    # Search known locations for columns/result
-    if not isinstance(resp, dict):
-        # If it's a list of dicts
-        if isinstance(resp, list):
-            # infer columns
-            cols = []
-            keys = set()
-            for item in resp:
-                if isinstance(item, dict):
-                    keys.update(item.keys())
-            cols = [{"fieldname": _derive_fieldname_from_label(k), "label": k} for k in keys]
-            return cols, resp
+def _infer_columns_from_keys(data: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+    """Infer column definitions from dict keys."""
+    keys: List[str] = []
+    seen = set()
+    for item in data:
+        if isinstance(item, dict):
+            for k in item.keys():
+                if k not in seen:
+                    keys.append(k)
+                    seen.add(k)
+    return [
+        {"fieldname": _derive_fieldname(k), "label": k, "fieldtype": "Data"}
+        for k in keys
+    ]
+
+
+def _find_columns_and_result(resp: Any) -> tuple[List[Dict[str, str]], Any]:
+    """Locate columns and result data in various response shapes."""
+    # Direct list of dicts
+    if isinstance(resp, list):
+        dict_items = [r for r in resp if isinstance(r, dict)]
+        if dict_items:
+            return _infer_columns_from_keys(dict_items), resp
         return [], resp
 
-    # check nested keys
+    if not isinstance(resp, dict):
+        return [], resp
+
+    # Check nested containers: data > message > top-level
     for container_key in ("data", "message", None):
         container = resp if container_key is None else resp.get(container_key)
-        if not container:
+        if container is None:
             continue
-        # if container is dict and has columns/result
-        if isinstance(container, dict) and ("columns" in container or "result" in container):
-            columns = container.get("columns", [])
-            result = container.get("result", [])
-            # sometimes container has 'result' as list of dicts
-            parsed_columns = [_parse_column(c) for c in columns] if columns else []
-            return parsed_columns, result
-        # if container itself is list
+
+        if isinstance(container, dict):
+            # Has columns + result
+            if "columns" in container or "result" in container:
+                cols_raw = container.get("columns", [])
+                result = container.get("result", [])
+                parsed = [_parse_column(c) for c in cols_raw] if cols_raw else []
+                return parsed, result
+
+            # Has message as a nested report
+            if "message" in container and isinstance(container["message"], dict):
+                msg = container["message"]
+                if "columns" in msg or "result" in msg:
+                    cols_raw = msg.get("columns", [])
+                    result = msg.get("result", [])
+                    parsed = [_parse_column(c) for c in cols_raw] if cols_raw else []
+                    return parsed, result
+
+        # Container is a list
         if isinstance(container, list):
-            # infer columns from keys
-            keys = set()
-            for item in container:
-                if isinstance(item, dict):
-                    keys.update(item.keys())
-            cols = [{"fieldname": _derive_fieldname_from_label(k), "label": k} for k in keys]
-            return cols, container
-        # if container is dict but columns not present, maybe top-level keys are columns/result
-    # top-level columns/result
-    if "columns" in resp or "result" in resp:
-        columns = resp.get("columns", [])
-        result = resp.get("result", [])
-        parsed_columns = [_parse_column(c) for c in columns] if columns else []
-        return parsed_columns, result
-    # fallback: see if resp has 'data' that's a list of dicts
-    if isinstance(resp.get("data"), list):
-        keys = set()
-        for item in resp.get("data"):
-            if isinstance(item, dict):
-                keys.update(item.keys())
-        cols = [{"fieldname": _derive_fieldname_from_label(k), "label": k} for k in keys]
-        return cols, resp.get("data")
+            dict_items = [r for r in container if isinstance(r, dict)]
+            if dict_items:
+                return _infer_columns_from_keys(dict_items), container
+            return [], container
 
     return [], resp
 
 
 def normalize_report(resp: Any) -> Dict[str, Any]:
+    """Normalize any ERPNext report response into a consistent format.
+
+    Returns:
+        {
+            "columns": [{"fieldname": ..., "label": ..., "fieldtype": ...}, ...],
+            "rows": [{field: value, ...}, ...],
+            "raw": original_response,
+            "summary": optional dict with summary data
+        }
+    """
     original = resp
-    cols, result = _extract_columns_and_result(resp)
+    cols, result = _find_columns_and_result(resp)
+
+    # Extract summary if present
+    summary: Optional[Dict[str, Any]] = None
+    if isinstance(resp, dict):
+        for key in ("data", "message", None):
+            container = resp if key is None else resp.get(key)
+            if isinstance(container, dict) and "summary" in container:
+                summary = container["summary"]
+                break
 
     rows: List[Dict[str, Any]] = []
 
-    # If result is list of lists and we have cols, map them
-    if isinstance(result, list) and result and all(isinstance(r, (list, tuple)) for r in result) and cols:
-        # ensure cols length matches
+    # Case 1: result is list of lists/tuples with columns defined
+    if (
+        isinstance(result, list)
+        and result
+        and all(isinstance(r, (list, tuple)) for r in result)
+        and cols
+    ):
         for row in result:
-            row_dict = {}
+            row_dict: Dict[str, Any] = {}
             for i, val in enumerate(row):
-                if i < len(cols):
-                    key = cols[i].get("fieldname") or cols[i].get("label")
-                else:
-                    key = f"col_{i}"
+                key = cols[i]["fieldname"] if i < len(cols) else f"col_{i}"
                 row_dict[key] = val
             rows.append(row_dict)
-        return {"columns": cols, "rows": rows, "raw": original}
+        out: Dict[str, Any] = {"columns": cols, "rows": rows, "raw": original}
+        if summary:
+            out["summary"] = summary
+        return out
 
-    # If result is list of dicts, normalize fieldnames
+    # Case 2: result is list of dicts
     if isinstance(result, list) and result and all(isinstance(r, dict) for r in result):
-        # if cols empty, infer from keys
         if not cols:
-            keys = set()
-            for item in result:
-                keys.update(item.keys())
-            cols = [{"fieldname": _derive_fieldname_from_label(k), "label": k} for k in keys]
+            cols = _infer_columns_from_keys(result)
         for item in result:
-            row = {}
+            row: Dict[str, Any] = {}
             for col in cols:
-                key = col.get("label")
-                fieldname = col.get("fieldname")
-                # prefer label key from item if present, else try fieldname
-                if key in item:
-                    row[fieldname] = item.get(key)
-                elif fieldname in item:
-                    row[fieldname] = item.get(fieldname)
-                else:
-                    # try lowercased label
-                    low = key.lower()
-                    if low in item:
-                        row[fieldname] = item.get(low)
-                    else:
-                        # try original
-                        row[fieldname] = item.get(key)
+                label = col["label"]
+                fieldname = col["fieldname"]
+                val = item.get(label)
+                if val is None:
+                    val = item.get(fieldname)
+                if val is None:
+                    val = item.get(label.lower())
+                row[fieldname] = val
             rows.append(row)
-        return {"columns": cols, "rows": rows, "raw": original}
+        out = {"columns": cols, "rows": rows, "raw": original}
+        if summary:
+            out["summary"] = summary
+        return out
 
-    # If result is a flat list of values, wrap as rows
-    if isinstance(result, list) and result and all(not isinstance(r, (list, dict, tuple)) for r in result):
-        # single column
-        col = {"fieldname": "value", "label": "Value"}
-        for v in result:
-            rows.append({"value": v})
-        return {"columns": [col], "rows": rows, "raw": original}
+    # Case 3: flat list of values
+    if (
+        isinstance(result, list)
+        and result
+        and all(not isinstance(r, (list, dict, tuple)) for r in result)
+    ):
+        col = {"fieldname": "value", "label": "Value", "fieldtype": "Data"}
+        rows = [{"value": v} for v in result]
+        out = {"columns": [col], "rows": rows, "raw": original}
+        if summary:
+            out["summary"] = summary
+        return out
 
-    # If we couldn't interpret, return original in rows
-    return {"columns": cols, "rows": [], "raw": original}
+    # Fallback: empty
+    out = {"columns": cols, "rows": rows, "raw": original}
+    if summary:
+        out["summary"] = summary
+    return out
+
+
+def report_to_csv_rows(normalized: Dict[str, Any]) -> tuple[List[str], List[List[Any]]]:
+    """Convert normalized report to (headers, data_rows) for CSV/table output.
+
+    Args:
+        normalized: Output from normalize_report().
+
+    Returns:
+        Tuple of (header_labels, list of value-lists).
+    """
+    headers = [c["label"] for c in normalized.get("columns", [])]
+    rows = []
+    for row in normalized.get("rows", []):
+        fnames = [c["fieldname"] for c in normalized.get("columns", [])]
+        rows.append([row.get(f, "") for f in fnames])
+    return headers, rows
+
+
+def format_report_table(normalized: Dict[str, Any], max_col_width: int = 30) -> str:
+    """Format a normalized report as a text table.
+
+    Args:
+        normalized: Output from normalize_report().
+        max_col_width: Maximum column width before truncation.
+
+    Returns:
+        Formatted text table string.
+    """
+    cols = normalized.get("columns", [])
+    rows = normalized.get("rows", [])
+
+    if not cols or not rows:
+        return "(no data)"
+
+    headers = [c["label"][:max_col_width] for c in cols]
+    fnames = [c["fieldname"] for c in cols]
+
+    # Compute column widths
+    widths = [len(h) for h in headers]
+    str_rows: List[List[str]] = []
+    for row in rows:
+        vals = [str(row.get(f, ""))[:max_col_width] for f in fnames]
+        str_rows.append(vals)
+        for i, v in enumerate(vals):
+            widths[i] = max(widths[i], len(v))
+
+    # Build table
+    sep = "+" + "+".join("-" * (w + 2) for w in widths) + "+"
+    header_line = (
+        "|" + "|".join(f" {h:<{widths[i]}} " for i, h in enumerate(headers)) + "|"
+    )
+    lines = [sep, header_line, sep]
+    for row in str_rows:
+        line = "|" + "|".join(f" {v:<{widths[i]}} " for i, v in enumerate(row)) + "|"
+        lines.append(line)
+    lines.append(sep)
+
+    # Add summary if present
+    summary = normalized.get("summary")
+    if summary:
+        lines.append("")
+        lines.append("Summary:")
+        for k, v in summary.items():
+            lines.append(f"  {k}: {v}")
+
+    return "\n".join(lines)
