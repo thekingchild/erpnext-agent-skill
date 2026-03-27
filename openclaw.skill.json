@@ -1,0 +1,33 @@
+{
+  "name": "erpnext",
+  "display_name": "ERPNext / Frappe API Skill",
+  "version": "1.1.0",
+  "author": "Nova",
+  "entrypoint": "skill_main.py",
+  "description": "OpenClaw-compatible ERPNext/Frappe skill for CRUD, search, reports, and exports.",
+  "runtime": "python3",
+  "requires": [
+    "requests>=2.20",
+    "python-dateutil>=2.8",
+    "XlsxWriter>=3.0"
+  ],
+  "intents": [
+    "test_connect",
+    "list",
+    "get",
+    "create",
+    "update",
+    "delete",
+    "run_report",
+    "call_method",
+    "stream_export",
+    "search",
+    "count",
+    "get_meta",
+    "list_doctypes"
+  ],
+  "compatibility": {
+    "platform": "openclaw",
+    "active_skills_layout": true
+  }
+}

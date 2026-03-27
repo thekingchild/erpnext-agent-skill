@@ -126,3 +126,17 @@ See `requirements.txt`:
 - `requests`
 - `python-dateutil`
 - `XlsxWriter`
+
+## Platform Compliance Artifacts
+
+This package includes multi-runtime manifests:
+
+- Generic: `skill.json`
+- OpenClaw profile: `openclaw.skill.json`
+- CoPaw profile: `copaw.skill.json`
+
+Run local manifest checks:
+
+```bash
+python3 validate_skill.py
+```
