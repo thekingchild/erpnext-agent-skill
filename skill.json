@@ -1,9 +1,28 @@
 {
   "name": "erpnext",
   "display_name": "ERPNext / Frappe API Skill",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "Nova",
   "entrypoint": "skill_main.py",
-  "description": "Search, query, and generate reports from ERPNext via Frappe REST/RPC. Uses environment variables for secrets.",
-  "requires": ["requests>=2.20"]
+  "description": "Robust Frappe/ERPNext skill for search, CRUD, report generation, metadata discovery, and exports over REST/RPC APIs.",
+  "requires": [
+    "requests>=2.20",
+    "python-dateutil>=2.8",
+    "XlsxWriter>=3.0"
+  ],
+  "intents": [
+    "test_connect",
+    "list",
+    "get",
+    "create",
+    "update",
+    "delete",
+    "run_report",
+    "call_method",
+    "stream_export",
+    "search",
+    "count",
+    "get_meta",
+    "list_doctypes"
+  ]
 }

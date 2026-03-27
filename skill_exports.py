@@ -6,12 +6,16 @@ Optional xlsxwriter dependency for XLSX support.
 
 import csv
 import json
-from typing import List, Dict, Any, Optional
+import importlib
+from typing import List, Dict, Any
 
-try:
-    from xlsxwriter import Workbook as XlsxWorkbook
-except ImportError:
-    XlsxWorkbook = None
+
+def _get_xlsx_workbook():
+    try:
+        module = importlib.import_module("xlsxwriter")
+        return getattr(module, "Workbook", None)
+    except Exception:
+        return None
 
 
 def json_list_to_csv(path: str, data: List[Dict[str, Any]]) -> str:
@@ -50,6 +54,7 @@ def json_list_to_xlsx(path: str, data: List[Dict[str, Any]]) -> str:
     Returns:
         File path.
     """
+    XlsxWorkbook = _get_xlsx_workbook()
     if XlsxWorkbook is None:
         raise RuntimeError(
             "XLSX export requires xlsxwriter. Install: pip install XlsxWriter"

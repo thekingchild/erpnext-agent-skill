@@ -21,8 +21,8 @@ import time
 import datetime
 import threading
 import logging
-from typing import Any, Dict, List, Optional, Union, Iterator, Tuple
-from urllib.parse import urljoin
+import importlib
+from typing import Any, Dict, List, Optional, Union
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -141,6 +141,20 @@ def load_credentials(
         "username": u,
         "password": p,
     }
+
+
+def _get_credential_env(prefix: str = ""):
+    """Backward-compatible credential helper returning token credentials.
+
+    Returns:
+        (site, api_key, api_secret)
+    """
+    creds = load_credentials(prefix=prefix)
+    if not (creds.get("api_key") and creds.get("api_secret")):
+        raise CredentialError(
+            "Missing ERPNext API token credentials. Set ERPNEXT_API_KEY and ERPNEXT_API_SECRET."
+        )
+    return creds["site"], creds["api_key"], creds["api_secret"]
 
 
 # ---------------------------------------------------------------------------
@@ -481,6 +495,25 @@ class ERPNextClient:
             "GET", f"{self._api_version}/resource/{doctype}", params=params
         )
 
+    # Backward-compatible aliases
+    def get_list(
+        self,
+        doctype: str,
+        fields: Optional[List[str]] = None,
+        filters: Optional[Union[List, Dict]] = None,
+        order_by: Optional[str] = None,
+        limit_page_length: int = 20,
+        limit_start: int = 0,
+    ) -> Dict[str, Any]:
+        return self.list(
+            doctype=doctype,
+            fields=fields,
+            filters=filters,
+            order_by=order_by,
+            limit=limit_page_length,
+            start=limit_start,
+        )
+
     def get_all(
         self,
         doctype: str,
@@ -520,6 +553,26 @@ class ERPNextClient:
                 break
         return results
 
+    def get_all_stream(
+        self,
+        doctype: str,
+        file_path: str,
+        fields: Optional[List[str]] = None,
+        filters: Optional[Union[List, Dict]] = None,
+        order_by: Optional[str] = None,
+        page_size: int = 200,
+        format: str = "jsonl",
+    ) -> Dict[str, Any]:
+        return self.stream_export(
+            doctype=doctype,
+            file_path=file_path,
+            fields=fields,
+            filters=filters,
+            order_by=order_by,
+            page_size=page_size,
+            fmt=format,
+        )
+
     def get(
         self,
         doctype: str,
@@ -545,6 +598,14 @@ class ERPNextClient:
             "GET", f"{self._api_version}/resource/{doctype}/{name}", params=params
         )
 
+    def get_doc(
+        self,
+        doctype: str,
+        name: str,
+        fields: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        return self.get(doctype=doctype, name=name, fields=fields)
+
     def create(self, doctype: str, doc: Dict[str, Any]) -> Dict[str, Any]:
         """Create a new document (POST /api/resource/{doctype}).
 
@@ -558,6 +619,9 @@ class ERPNextClient:
         return self._request(
             "POST", f"{self._api_version}/resource/{doctype}", json_body=doc
         )
+
+    def create_doc(self, doctype: str, doc: Dict[str, Any]) -> Dict[str, Any]:
+        return self.create(doctype=doctype, doc=doc)
 
     def update(
         self, doctype: str, name: str, changes: Dict[str, Any]
@@ -578,6 +642,11 @@ class ERPNextClient:
             "PUT", f"{self._api_version}/resource/{doctype}/{name}", json_body=changes
         )
 
+    def update_doc(
+        self, doctype: str, name: str, changes: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        return self.update(doctype=doctype, name=name, changes=changes)
+
     def delete(self, doctype: str, name: str) -> Dict[str, Any]:
         """Delete a document (DELETE /api/resource/{doctype}/{name}).
 
@@ -589,6 +658,9 @@ class ERPNextClient:
             Dict confirming deletion.
         """
         return self._request("DELETE", f"{self._api_version}/resource/{doctype}/{name}")
+
+    def delete_doc(self, doctype: str, name: str) -> Dict[str, Any]:
+        return self.delete(doctype=doctype, name=name)
 
     # ---- Bulk operations ----
 
@@ -838,6 +910,9 @@ class ERPNextClient:
             json_body=params or {},
         )
 
+    def call_method(self, method_path: str, params: Optional[Dict] = None) -> Any:
+        return self.call(method_path=method_path, params=params)
+
     # ---- File operations ----
 
     def upload_file(
@@ -928,12 +1003,13 @@ class ERPNextClient:
         """
         import csv as csv_mod
 
+        XlsxWorkbook = None
         xlsx_available = False
         try:
-            from xlsxwriter import Workbook as XlsxWorkbook
-
-            xlsx_available = True
-        except ImportError:
+            module = importlib.import_module("xlsxwriter")
+            XlsxWorkbook = getattr(module, "Workbook", None)
+            xlsx_available = XlsxWorkbook is not None
+        except Exception:
             XlsxWorkbook = None
 
         mode = fmt.lower()
